@@ -205,6 +205,14 @@ def parse_args():
     sglang_group.add_argument("--sglang-enable-dp-lm-head", action="store_true")
     sglang_group.add_argument("--sglang-ep-size", type=int, default=1)
     sglang_group.add_argument(
+        "--sglang-swa-full-tokens-ratio",
+        type=float,
+        default=None,
+        help="SWA / full KV pool size ratio for hybrid sliding-window models (e.g. "
+        "Gemma 4). SGLang defaults to 0.8, which leaves the SWA pool smaller than "
+        "batch_size * max_length; use 1.0 to capture full batches.",
+    )
+    sglang_group.add_argument(
         "--sglang-disable-radix-cache",
         action="store_true",
         help=(
@@ -306,7 +314,7 @@ def _generate_shared_vocab_mapping(
 
 
 def _sglang_kwargs(args: argparse.Namespace) -> Dict[str, object]:
-    return {
+    kwargs: Dict[str, object] = {
         "attention_backend": args.sglang_attention_backend,
         "mem_fraction_static": args.sglang_mem_fraction_static,
         "context_length": args.sglang_context_length,
@@ -320,6 +328,9 @@ def _sglang_kwargs(args: argparse.Namespace) -> Dict[str, object]:
         "max_running_requests": args.batch_size,
         "max_total_tokens": args.batch_size * args.max_length,
     }
+    if getattr(args, "sglang_swa_full_tokens_ratio", None) is not None:
+        kwargs["swa_full_tokens_ratio"] = args.sglang_swa_full_tokens_ratio
+    return kwargs
 
 
 def resolve_offline_capture_plan(
