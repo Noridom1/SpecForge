@@ -212,6 +212,10 @@ def safe_conversations_generator(file_path):
                 continue
             try:
                 row = json.loads(line)
+                # Preformatted rows (--is-preformatted) carry only the rendered text.
+                if "conversations" not in row and isinstance(row.get("text"), str):
+                    yield {"text": row["text"]}
+                    continue
                 raw_convs = row.get("conversations", [])
 
                 # 1. Ensure 'conversations' is a list
