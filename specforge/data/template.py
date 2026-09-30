@@ -405,6 +405,20 @@ TEMPLATE_REGISTRY.register(
     ),
 )
 
+# Gemma 4 renders history turns as ``<|turn>model\n{content}<turn|>\n``. The
+# non-thinking generation prompt appends an empty thought channel, so
+# preformatted serving-shaped text may carry it; it is never trained on.
+TEMPLATE_REGISTRY.register(
+    name="gemma4",
+    template=ChatTemplate(
+        assistant_header="<|turn>model\n",
+        user_header="<|turn>user\n",
+        system_prompt=None,
+        end_of_turn_token="<turn|>\n",
+        ignore_token=["<|channel>thought\n<channel|>"],
+    ),
+)
+
 TEMPLATE_REGISTRY.register(
     name="longcat",
     template=ChatTemplate(
