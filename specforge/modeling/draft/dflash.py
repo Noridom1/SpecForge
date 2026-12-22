@@ -26,7 +26,7 @@ from .dflash_mask import (
     resolve_dflash_is_causal,
 )
 from .flex_attention import compile_friendly_flex_attention
-from .flex_attention_backend import flex_attention_backend
+from .flex_attention_backend import flex_attention_backend, flex_attention_tile_options
 from .registry import register_draft
 
 FULL_ATTENTION = "full_attention"
@@ -332,6 +332,7 @@ class Qwen3DFlashAttentionBase(nn.Module):
         valid_queries = None
         if self.config._attn_implementation == "flex_attention":
             kernel_options = dict(kwargs.pop("kernel_options", None) or {})
+            kernel_options.update(flex_attention_tile_options(q.shape[-1], q.device))
             backend = flex_attention_backend()
             if backend is not None:
                 kernel_options["BACKEND"] = backend

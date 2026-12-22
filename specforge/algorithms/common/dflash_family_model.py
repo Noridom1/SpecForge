@@ -12,6 +12,12 @@ from specforge.algorithms.common.dflash_metrics import hard_label_prefix_counts
 from specforge.core import fused_loss
 from specforge.core.chunking import checkpointed_chunk_reduce
 from specforge.core.position_weights import DPACE_LOSS_TYPES, dpace_weights
+from specforge.core.token_objective import (
+    TokenObjectiveConfig,
+    compose_token_objective,
+    lk_kl_weight,
+    token_objective_chunk_terms,
+)
 from specforge.modeling.draft.dflash import DFlashDraftModel
 from specforge.modeling.draft.dflash_mask import (
     create_dflash_block_mask,
@@ -83,6 +89,7 @@ class DFlashObjectiveTerms(NamedTuple):
     selector_correct_num: torch.Tensor
     selector_weight_den: torch.Tensor
     selector_covered_num: torch.Tensor
+    teacher_l1_num: torch.Tensor
 
 
 class DFlashMetricTerms(NamedTuple):
@@ -267,6 +274,8 @@ class OnlineDFlashModel(nn.Module):
         teacher_metrics: bool = True,
         fused_logits_loss: bool = True,
         objective_checkpointing: bool = True,
+        ce_loss_alpha: float = 1.0,
+        l1_loss_alpha: float = 0.0,
     ):
         super().__init__()
         if metric_top_k <= 0:
@@ -288,6 +297,17 @@ class OnlineDFlashModel(nn.Module):
         if lk_loss_type not in _VALID_LK_LOSS_TYPES:
             raise ValueError(
                 "lk_loss_type must be one of None, 'alpha', 'lambda', or 'tv'"
+            )
+        if ce_loss_alpha < 0 or l1_loss_alpha < 0:
+            raise ValueError("ce_loss_alpha and l1_loss_alpha must be >= 0")
+        if ce_loss_alpha + l1_loss_alpha <= 0:
+            raise ValueError("ce_loss_alpha + l1_loss_alpha must be > 0")
+        if (l1_loss_alpha > 0 or ce_loss_alpha != 1.0) and (
+            loss_type != "dflash" or lk_loss_type is not None
+        ):
+            raise ValueError(
+                "ce_loss_alpha/l1_loss_alpha compose the plain DFlash CE objective "
+                "only (loss_type='dflash', lk_loss_type=None)"
             )
 
         self.draft_model = draft_model
@@ -313,6 +333,11 @@ class OnlineDFlashModel(nn.Module):
         self.metric_top_k = int(metric_top_k)
         # Diagnostics-only: compare against target_last_hidden_states when fed.
         self.teacher_metrics = bool(teacher_metrics)
+        # Token-objective weights ``ce_alpha * CE + l1_alpha * L1``; the shared
+        # objective (``token_objective``) applies them and reads
+        # target_last_hidden_states when ``l1_alpha > 0``.
+        self.ce_loss_alpha = float(ce_loss_alpha)
+        self.l1_loss_alpha = float(l1_loss_alpha)
         candidate_selector = getattr(self.draft_model, "candidate_selector", None)
         self.fused_logits_loss = fused_logits_loss
         self._selector_objective_enabled = (
@@ -331,6 +356,29 @@ class OnlineDFlashModel(nn.Module):
         self._cached_block_mask: Optional[BlockMask] = None
         self._cached_seq_len: Optional[int] = None
         self._cached_bsz: Optional[int] = None
+
+    @property
+    def token_objective(self) -> TokenObjectiveConfig:
+        """The shared token objective bound to the unary prediction output.
+
+        Derived from the resolved loss attributes (``loss_type``,
+        ``lk_loss_type``, ``kl_scale``, ``kl_decay``, ``dpace_alpha``,
+        ``ce_loss_alpha``, ``l1_loss_alpha``) so the objective and the resume
+        contract never disagree.
+        """
+
+        return TokenObjectiveConfig(
+            hard_ce_weight=self.ce_loss_alpha,
+            teacher_l1_weight=self.l1_loss_alpha,
+            hard_label_mode=self.lk_loss_type,
+            kl_scale=self.kl_scale,
+            kl_decay=self.kl_decay,
+        )
+
+    @property
+    def requires_teacher_distribution(self) -> bool:
+        """Objective data requirement, separate from confidence and diagnostics."""
+        return self.token_objective.requires_teacher_distribution
 
     def _sample_anchor_positions(
         self,
@@ -786,14 +834,26 @@ class OnlineDFlashModel(nn.Module):
         weight_mask: torch.Tensor,
         predecessor_ids: torch.Tensor,
         sequence_anchor_scale: Optional[torch.Tensor] = None,
+        aligned_target_hidden: Optional[torch.Tensor] = None,
     ) -> DFlashObjectiveTerms:
         """Return additive objective/metric terms, optionally omitting anchor slot 0."""
 
         block_size = hidden.shape[2]
+        teacher_logits = None
+        if self.requires_teacher_distribution:
+            if aligned_target_hidden is None:
+                raise ValueError(
+                    "the token objective distills from the teacher distribution "
+                    "(l1_loss_alpha > 0) and needs target_last_hidden_states"
+                )
+            # Raw frozen-head logits, as in the dflash/teacher diagnostics.
+            with torch.no_grad():
+                teacher_logits = self._project_logits(aligned_target_hidden)
         candidate_selector = getattr(self.draft_model, "candidate_selector", None)
         terms = self._logits_loss_terms(
             self._dflash_logits(hidden),
             target_ids,
+            teacher_logits=teacher_logits,
             top_k=candidate_selector.top_k if self._selector_objective_enabled else 0,
         )
         neg_log_q = terms.cross_entropy
@@ -822,11 +882,15 @@ class OnlineDFlashModel(nn.Module):
         else:  # defensive: __init__ validates the configured loss type.
             raise ValueError(f"unknown loss_type {self.loss_type!r}")
 
-        ce_loss_num = (neg_log_q * loss_weights).sum()
-        if self.lk_loss_type in {"lambda", "tv"}:
-            tv_loss_num = ((1.0 - target_probability) * loss_weights).sum()
-        else:
-            tv_loss_num = ce_loss_num.new_zeros(())
+        token = token_objective_chunk_terms(
+            self.token_objective,
+            cross_entropy=neg_log_q,
+            hard_weights=loss_weights,
+            teacher_l1=terms.teacher_l1,
+            teacher_weights=loss_weights,
+        )
+        ce_loss_num, tv_loss_num = token.ce_num, token.hard_tv_num
+        teacher_l1_num = token.teacher_l1_num
         target_probability_num = (target_probability.detach() * weight_mask).sum()
 
         selector_terms = SelectorTerms.zeros(ce_loss_num)
@@ -882,6 +946,7 @@ class OnlineDFlashModel(nn.Module):
             selector_correct_num=selector_terms.correct_num,
             selector_weight_den=selector_terms.weight_den,
             selector_covered_num=selector_terms.covered_num,
+            teacher_l1_num=teacher_l1_num,
         )
 
     @torch.no_grad()
@@ -1259,10 +1324,7 @@ class OnlineDFlashModel(nn.Module):
     ) -> Optional[torch.Tensor]:
         """Return the LK-lambda CE weight, or ``None`` for other objectives."""
 
-        if self.lk_loss_type != "lambda":
-            return None
-        acceptance = probability_num / probability_den.clamp_min(1.0)
-        return self.kl_scale * torch.exp(-self.kl_decay * acceptance.detach())
+        return lk_kl_weight(self.token_objective, probability_num, probability_den)
 
     def _compose_token_objective(
         self,
@@ -1270,18 +1332,18 @@ class OnlineDFlashModel(nn.Module):
         tv_num: torch.Tensor,
         probability_num: torch.Tensor,
         probability_den: torch.Tensor,
+        teacher_l1_num: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Compose a hard-target CE/TV/LK numerator after chunk reduction."""
+        """Compose the CE/TV/LK numerator and the optional teacher L1 term."""
 
-        if self.lk_loss_type is None or self.lk_loss_type == "alpha":
-            # With a one-hot target distribution, LK-alpha is exactly NLL/CE.
-            return ce_num
-        if self.lk_loss_type == "tv":
-            return tv_num
-        if self.lk_loss_type == "lambda":
-            kl_weight = self._lk_kl_weight(probability_num, probability_den)
-            return kl_weight * ce_num + (1.0 - kl_weight) * tv_num
-        raise ValueError(f"unknown lk_loss_type {self.lk_loss_type!r}")
+        return compose_token_objective(
+            self.token_objective,
+            ce_num=ce_num,
+            hard_tv_num=tv_num,
+            teacher_l1_num=teacher_l1_num,
+            probability_num=probability_num,
+            probability_den=probability_den,
+        )
 
     def forward(
         self,
@@ -1347,6 +1409,12 @@ class OnlineDFlashModel(nn.Module):
             self.block_size,
             -1,
         )
+        needs_teacher_objective = self.requires_teacher_distribution
+        if needs_teacher_objective and target_last_hidden_states is None:
+            raise ValueError(
+                "the token objective distills from the teacher distribution "
+                "(l1_loss_alpha > 0) and needs target_last_hidden_states"
+            )
         aligned_target_hidden = (
             self._aligned_target_hidden(
                 target_last_hidden_states,
@@ -1354,11 +1422,16 @@ class OnlineDFlashModel(nn.Module):
             )
             if (
                 target_last_hidden_states is not None
-                and collect_detailed_metrics
-                and self.teacher_metrics
+                and (
+                    needs_teacher_objective
+                    or (collect_detailed_metrics and self.teacher_metrics)
+                )
             )
             else None
         )
+        # The teacher diagnostics stay opt-out even when the objective reads
+        # the teacher state on every step.
+        teacher_metric_hidden = aligned_target_hidden if self.teacher_metrics else None
         sequence_anchor_scale = None
         if self.loss_type in DPACE_LOSS_TYPES:
             sequence_anchor_scale = self._sequence_anchor_scale(weight_mask)
@@ -1377,7 +1450,7 @@ class OnlineDFlashModel(nn.Module):
                     target_ids,
                     weight_mask,
                     predecessor_ids,
-                    aligned_target_hidden,
+                    teacher_metric_hidden,
                     sequence_anchor_scale,
                     torch.arange(anchor_positions.shape[1], device=device).unsqueeze(0),
                     chunk_size=self.objective_chunk_blocks,
@@ -1402,6 +1475,16 @@ class OnlineDFlashModel(nn.Module):
                 predecessor_ids[:, :, 1:],
                 sequence_anchor_scale,
             )
+        if needs_teacher_objective:
+            # Chunked with the other block tensors, with the same slot-0 skip.
+            objective_inputs = (
+                *objective_inputs,
+                (
+                    aligned_target_hidden[:, :, 1:]
+                    if self.block_size > 1
+                    else aligned_target_hidden
+                ),
+            )
         (
             ce_loss_num,
             tv_loss_num,
@@ -1414,6 +1497,7 @@ class OnlineDFlashModel(nn.Module):
             selector_correct_num,
             selector_weight_den,
             selector_covered_num,
+            teacher_l1_num,
         ) = checkpointed_chunk_reduce(
             self._dflash_objective_chunk_terms,
             *objective_inputs,
@@ -1426,6 +1510,7 @@ class OnlineDFlashModel(nn.Module):
             tv_loss_num,
             target_probability_num,
             accuracy_denom,
+            teacher_l1_num,
         )
         loss_num = token_loss_num
         effective_selector_alpha = (
@@ -1452,10 +1537,21 @@ class OnlineDFlashModel(nn.Module):
                 accuracy_denom.detach(),
             ),
             "lk_loss" if self.lk_loss_type is not None else "ce_loss": (
-                token_loss_num.detach(),
+                (
+                    token_loss_num if self.lk_loss_type is not None else ce_loss_num
+                ).detach(),
                 loss_denominator.detach(),
             ),
         }
+        if not self.token_objective.uses_default_weights:
+            ratio_metrics["l1_loss"] = (
+                teacher_l1_num.detach(),
+                loss_denominator.detach(),
+            )
+            ratio_metrics["token_objective"] = (
+                token_loss_num.detach(),
+                loss_denominator.detach(),
+            )
         lk_kl_weight = self._lk_kl_weight(target_probability_num, accuracy_denom)
         if lk_kl_weight is not None:
             ratio_metrics["objective/lk_kl_weight"] = (
@@ -1523,7 +1619,7 @@ class OnlineDFlashModel(nn.Module):
                 top_k,
                 has_selector=candidate_selector is not None,
             )
-            if aligned_target_hidden is not None:
+            if teacher_metric_hidden is not None:
                 ratio_metrics["dflash/teacher/unary_overlap_chain_length"] = (
                     terms.teacher_expected_accepted_length_num.detach(),
                     terms.block_den.detach(),
@@ -1565,7 +1661,7 @@ class OnlineDFlashModel(nn.Module):
                     terms.greedy_accepted_length_num.detach(),
                     terms.block_den.detach(),
                 )
-                if aligned_target_hidden is not None:
+                if teacher_metric_hidden is not None:
                     self._add_ratio_family(
                         ratio_metrics,
                         "dflash2/selector/self_conditioned_teacher_argmax_agreement",
@@ -1944,6 +2040,14 @@ class OnlineDSparkModel(OnlineDFlashModel):
         self.dspark_l1_loss_alpha = float(dspark_l1_loss_alpha)
         self.dspark_confidence_head_alpha = float(dspark_confidence_head_alpha)
 
+    @property
+    def token_objective(self) -> TokenObjectiveConfig:
+        """CE and teacher L1 on DSpark's corrected logits."""
+        return TokenObjectiveConfig(
+            hard_ce_weight=self.dspark_ce_loss_alpha,
+            teacher_l1_weight=self.dspark_l1_loss_alpha,
+        )
+
     def _build_dspark_labels_and_mask(
         self,
         input_ids: torch.Tensor,
@@ -2025,16 +2129,21 @@ class OnlineDSparkModel(OnlineDFlashModel):
             terms.teacher_argmax_ids,
             terms.teacher_top1_probability,
         )
-        ce_num = (cross_entropy * loss_weights).sum()
+        token = token_objective_chunk_terms(
+            self.token_objective,
+            cross_entropy=cross_entropy,
+            hard_weights=loss_weights,
+            teacher_l1=l1_per_token,
+            teacher_weights=loss_weights,
+        )
+        ce_num, l1_num = token.ce_num, token.teacher_l1_num
         zero = ce_num.new_zeros(())
-        l1_num = confidence_num = confidence_error_num = zero
+        confidence_num = confidence_error_num = zero
         teacher_agreement_num = teacher_top1_num = draft_top1_num = zero
         tau_num = tau_den = zero
         accept_probability = None
         if l1_per_token is not None:
             accept_probability = (1.0 - 0.5 * l1_per_token).clamp(0.0, 1.0)
-            if self.dspark_l1_loss_alpha > 0:
-                l1_num = (l1_per_token * loss_weights).sum()
 
         confidence_pred = self.draft_model.predict_confidence(
             hidden,
@@ -2120,7 +2229,7 @@ class OnlineDSparkModel(OnlineDFlashModel):
         )
         loss_weights = self._dspark_loss_weight_mask(eval_mask)
         local_loss_den = loss_weights.sum()
-        need_target = self.dspark_l1_loss_alpha > 0 or (
+        need_target = self.requires_teacher_distribution or (
             self.dspark_confidence_head_alpha > 0
             and getattr(self.draft_model, "confidence_head", None) is not None
         )
@@ -2185,13 +2294,14 @@ class OnlineDSparkModel(OnlineDFlashModel):
             (global_loss_den > 0).any(),
             "DSpark objective has no supervised target tokens",
         )
+        token_loss_num = compose_token_objective(
+            self.token_objective,
+            ce_num=ce_num,
+            teacher_l1_num=l1_num,
+        )
         loss = (
             world_size
-            * (
-                self.dspark_ce_loss_alpha * ce_num
-                + self.dspark_l1_loss_alpha * l1_num
-                + self.dspark_confidence_head_alpha * confidence_num
-            )
+            * (token_loss_num + self.dspark_confidence_head_alpha * confidence_num)
             / global_loss_den
         )
 

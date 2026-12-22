@@ -405,6 +405,8 @@ def build_dflash_model(
             kl_decay=cfg.training.kl_decay,
             teacher_metrics=cfg.training.dflash_teacher_metrics,
             fused_logits_loss=cfg.training.fused_logits_loss,
+            ce_loss_alpha=cfg.training.dflash_ce_loss_alpha,
+            l1_loss_alpha=cfg.training.dflash_l1_loss_alpha,
         ),
     )
 
